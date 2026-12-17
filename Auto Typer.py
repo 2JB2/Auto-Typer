@@ -1,64 +1,107 @@
-import time
-import pyautogui
-import random
-import tkinter as tk
-from tkinter import filedialog, messagebox, ttk, scrolledtext
-import keyboard
-import threading
 import json
-import os
 import logging
-from PIL import Image, ImageTk
-from datetime import datetime
+import os
+import sys
+import threading
+import time
+import tkinter as tk
+from tkinter import filedialog, messagebox, scrolledtext, ttk
 
-# Configure logging
-logging.basicConfig(
-    filename='autotyper.log',
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s'
-)
+import pyautogui
+from PIL import Image, ImageTk
+
+from typing_engine import typing_steps
+
+
+def watch_stop_key(hotkey):
+    """Return a stop check and a cleanup function for one typing session."""
+    if sys.platform == "win32":
+        import keyboard
+
+        stopped = threading.Event()
+        if "+" in hotkey:
+            remove = keyboard.add_hotkey(hotkey, stopped.set)
+        else:
+            # A single stop key must work even with a modifier held down.
+            remove = keyboard.on_press_key(hotkey, lambda event: stopped.set())
+        return stopped.is_set, remove
+
+    # The keyboard package requires elevated privileges on Linux and macOS.
+    # Use the native key code from PyAutoGUI in the current desktop session.
+    code = pyautogui.platformModule.keyboardMapping.get(hotkey)
+    if code is None:
+        raise ValueError("Choose a single key, such as esc or f1.")
+    if sys.platform == "darwin":
+        import Quartz
+
+        def pressed():
+            return Quartz.CGEventSourceKeyState(Quartz.kCGEventSourceStateCombinedSessionState, code)
+
+        return pressed, lambda: None
+
+    from Xlib import display
+
+    if not code:
+        raise ValueError("That key is unavailable on this keyboard.")
+    connection = display.Display()
+
+    def pressed():
+        return bool(connection.query_keymap()[code // 8] & (1 << (code % 8)))
+
+    return pressed, connection.close
+
+
+def send_key(char):
+    # Tk schedules the pacing, including the delay between each keystroke.
+    if char == "<" and sys.platform.startswith("linux"):
+        # On US X11 layouts the separate "less" key plus Shift produces ">".
+        pyautogui.hotkey("shift", ",", _pause=False)
+    else:
+        key = {"\n": "enter", "\t": "tab", "\b": "backspace"}.get(char, char)
+        pyautogui.press(key, _pause=False)
+
 
 class AutoTyperApp:
+    DEFAULT_SHORTCUTS = {'save': '<Control-s>', 'open': '<Control-o>', 'new': '<Control-n>'}
+    WINDOW_SIZES = ("800x900", "1024x768", "1280x720")
+
     def __init__(self, root):
         self.root = root
-        self.stop_typing = False
+        self.progress_win = None
         self.dark_mode = False
-        self.preview_active = False
+        self._preview_after = None
         self.preview_win = None
         self.preview_console = None
         self.config_file = 'autotyper_config.json'
-        self.typing_thread = None
+        self._typing_after = None
         self.hotkey = 'esc'
-        self.shortcuts = {
-            'save': '<Control-s>',
-            'open': '<Control-o>',
-            'new': '<Control-n>'
-        }
+        self.shortcuts = self.DEFAULT_SHORTCUTS.copy()
+        self._shortcut_ids = {}
+        self._loading_config = True
         self.setup_ui()
         self.load_config()
 
     def setup_ui(self):
         self.root.title("Auto Typer")
-        self.root.geometry("800x900")
-        self.root.minsize(700, 800)
+        self.root.minsize(700, 640)
+        self._fit_window(self.WINDOW_SIZES[0])
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
 
         try:
             logo_path = os.path.join(os.path.dirname(__file__), "logo.ico")
             if os.path.exists(logo_path):
-                logo_img = Image.open(logo_path)
-                logo = ImageTk.PhotoImage(logo_img)
-                self.root.iconphoto(True, logo)
+                with Image.open(logo_path) as logo_img:
+                    self.root.iconphoto(True, ImageTk.PhotoImage(logo_img))
         except Exception as e:
             logging.error(f"Failed to load logo: {e}")
 
         self.setup_style()
         
         self.main_container = ttk.Frame(self.root, style="MainFrame.TFrame")
-        self.main_container.pack(expand=True, fill="both", padx=25, pady=25)
+        self.main_container.pack(expand=True, fill="both", padx=20, pady=12)
         
         self.header_frame = ttk.Frame(self.main_container, style="Header.TFrame")
-        self.header_frame.pack(fill="x", pady=(0, 25))
+        self.header_frame.pack(fill="x", pady=(0, 12))
         
         header_label = ttk.Label(self.header_frame, text="Auto Typer", style="HeaderText.TLabel")
         header_label.pack(side="left", padx=15)
@@ -78,7 +121,7 @@ class AutoTyperApp:
         self.setup_info_tab()
         
         self.footer_frame = ttk.Frame(self.main_container, style="Footer.TFrame")
-        self.footer_frame.pack(fill="x", pady=(25, 0))
+        self.footer_frame.pack(fill="x", before=self.notebook, side="bottom", pady=(8, 0))
         
         version_label = ttk.Label(self.footer_frame, text="v2.0.0 - Jfreaky", style="FooterText.TLabel")
         version_label.pack(side="right", padx=15)
@@ -144,6 +187,9 @@ class AutoTyperApp:
         style = ttk.Style()
         style.theme_use('clam')
         
+        style.configure("TFrame", background=self.white)
+        style.configure("Section.TLabel", foreground=self.primary_color)
+        style.configure("Description.TLabel", foreground=self.gray_text)
         style.configure("MainFrame.TFrame", background=self.white)
         style.configure("Header.TFrame", background=self.white)
         style.configure("Footer.TFrame", background=self.white)
@@ -166,6 +212,8 @@ class AutoTyperApp:
         
         style.configure("TEntry",
                         font=("Helvetica", 12),
+                        foreground=self.text_color,
+                        insertcolor=self.text_color,
                         fieldbackground=self.white)
         
         style.configure("TButton",
@@ -266,7 +314,7 @@ class AutoTyperApp:
         file_label = ttk.Label(top_frame, text="Text File:", font=("Helvetica", 12))
         file_label.pack(side="left", padx=(15, 5))
         
-        self.file_entry = ttk.Entry(top_frame, width=50, font=("Helvetica", 12))
+        self.file_entry = ttk.Entry(top_frame, width=20, font=("Helvetica", 12))
         self.file_entry.pack(side="left", padx=5, fill="x", expand=True)
         
         browse_btn = ttk.Button(top_frame, text="Browse", 
@@ -295,10 +343,10 @@ class AutoTyperApp:
             highlightcolor=self.border_color,
             padx=12,
             pady=12,
-            height=18
+            height=8
         )
         self.editor.pack(fill="both", expand=True, padx=5, pady=5)
-        self.editor.bind('<Tab>', lambda e: self.focus_next_widget())
+        self.editor.bind("<Tab>", self.focus_next_widget)
         
         action_frame = ttk.Frame(self.main_frame, style="Tab.TFrame")
         action_frame.pack(fill="x", pady=20, padx=15)
@@ -326,7 +374,7 @@ class AutoTyperApp:
 
     def setup_options_tab(self):
         self.options_content = ttk.Frame(self.options_frame, style="Tab.TFrame")
-        self.options_content.pack(fill="both", expand=True, padx=25, pady=25)
+        self.options_content.pack(fill="both", expand=True, padx=12, pady=12)
         
         self.options_notebook = ttk.Notebook(self.options_content)
         self.typing_frame = ttk.Frame(self.options_notebook, style="Tab.TFrame")
@@ -341,13 +389,14 @@ class AutoTyperApp:
 
     def setup_typing_options(self):
         card_frame = ttk.Frame(self.typing_frame, style="Tab.TFrame")
-        card_frame.pack(fill="both", padx=15, pady=15)
+        card_frame.pack(fill="both", padx=15, pady=8)
         
         title_label = ttk.Label(card_frame, text="Typing Behavior Settings", 
                                font=("Helvetica", 16, "bold"), 
-                               foreground=self.primary_color)
-        title_label.grid(row=0, column=0, columnspan=3, sticky="w", padx=15, pady=(10, 25))
+                               style="Section.TLabel")
+        title_label.grid(row=0, column=0, columnspan=3, sticky="w", padx=15, pady=(8, 12))
         
+        card_frame.columnconfigure(1, weight=1)
         self.setup_slider_option(card_frame, 1, "Delay between words (seconds):", 
                                 0.0, 2.0, 0.0, "delay_var")
         self.setup_slider_option(card_frame, 2, "Typo Chance:", 
@@ -358,7 +407,7 @@ class AutoTyperApp:
                                 0.0, 0.3, 0.0, "pause_var")
         
         hotkey_frame = ttk.Frame(card_frame)
-        hotkey_frame.grid(row=5, column=0, columnspan=3, pady=12)
+        hotkey_frame.grid(row=5, column=0, columnspan=3, pady=8)
         ttk.Label(hotkey_frame, text="Stop Hotkey:", font=("Helvetica", 12)).pack(side="left", padx=15)
         self.hotkey_entry = ttk.Entry(hotkey_frame, width=10, font=("Helvetica", 12))
         self.hotkey_entry.insert(0, self.hotkey)
@@ -366,7 +415,7 @@ class AutoTyperApp:
         self.add_tooltip(self.hotkey_entry, "Key to stop typing (e.g., 'esc', 'f1')")
         
         preset_frame = ttk.Frame(card_frame)
-        preset_frame.grid(row=6, column=0, columnspan=3, pady=12)
+        preset_frame.grid(row=6, column=0, columnspan=3, pady=8)
         ttk.Label(preset_frame, text="Preset:", font=("Helvetica", 12)).pack(side="left", padx=15)
         self.preset_var = tk.StringVar(value="Custom")
         preset_menu = ttk.OptionMenu(preset_frame, self.preset_var, "Custom", 
@@ -376,32 +425,26 @@ class AutoTyperApp:
         self.add_tooltip(preset_menu, "Select a typing behavior preset")
         
         desc_frame = ttk.Frame(self.typing_frame, style="Tab.TFrame")
-        desc_frame.pack(fill="x", padx=15, pady=(25, 15))
-        
-        desc_text = """These settings control how the text is typed to simulate natural human typing behavior:
-        
-• Higher delay values make typing slower, lower values make it faster
-• Typo chance adds occasional errors that are immediately corrected
-• Delete chance simulates rethinking and rewriting parts of text
-• Pause chance adds natural breaks in typing rhythm
-• Stop hotkey stops typing when pressed
-• Presets provide pre-configured typing behaviors"""
-        
+        desc_frame.pack(fill="x", padx=15, pady=8)
+        desc_text = """Delay sets the time between words. A chance of 0.10 means 10%.
+Typos add a wrong letter and correct it. Delete retypes ten recent words.
+Pauses last 2 to 5 seconds. Use the stop key to cancel at any time."""
+
         desc_label = ttk.Label(desc_frame, text=desc_text, 
                               wraplength=650, 
                               justify="left",
-                              foreground=self.gray_text,
+                              style="Description.TLabel",
                               font=("Helvetica", 11))
         desc_label.pack(anchor="w", padx=15)
 
     def setup_general_options(self):
         card_frame = ttk.Frame(self.general_frame, style="Tab.TFrame")
-        card_frame.pack(fill="both", padx=15, pady=15)
+        card_frame.pack(fill="both", padx=15, pady=8)
         
         title_label = ttk.Label(card_frame, text="General Settings", 
                                font=("Helvetica", 16, "bold"), 
-                               foreground=self.primary_color)
-        title_label.grid(row=0, column=0, columnspan=2, sticky="w", padx=15, pady=(10, 25))
+                               style="Section.TLabel")
+        title_label.grid(row=0, column=0, columnspan=2, sticky="w", padx=15, pady=(8, 12))
         
         # Window size
         size_frame = ttk.Frame(card_frame)
@@ -409,7 +452,7 @@ class AutoTyperApp:
         ttk.Label(size_frame, text="Window Size:", font=("Helvetica", 12)).pack(side="left", padx=15)
         self.size_var = tk.StringVar(value="800x900")
         size_menu = ttk.OptionMenu(size_frame, self.size_var, "800x900", 
-                                 "800x900", "1024x768", "1280x720", 
+                                 *self.WINDOW_SIZES,
                                  command=self.change_window_size)
         size_menu.pack(side="left", padx=5)
         self.add_tooltip(size_menu, "Change the application window size")
@@ -417,27 +460,18 @@ class AutoTyperApp:
         # Shortcuts
         shortcut_frame = ttk.Frame(card_frame)
         shortcut_frame.grid(row=2, column=0, columnspan=2, pady=12, sticky="w")
-        ttk.Label(shortcut_frame, text="Shortcuts:", font=("Helvetica", 12)).pack(side="left", padx=15)
-        
-        self.save_shortcut = ttk.Entry(shortcut_frame, width=15, font=("Helvetica", 12))
-        self.save_shortcut.insert(0, self.shortcuts['save'])
-        self.save_shortcut.pack(side="left", padx=5)
-        self.add_tooltip(self.save_shortcut, "Shortcut for saving file")
-        
-        self.open_shortcut = ttk.Entry(shortcut_frame, width=15, font=("Helvetica", 12))
-        self.open_shortcut.insert(0, self.shortcuts['open'])
-        self.open_shortcut.pack(side="left", padx=5)
-        self.add_tooltip(self.open_shortcut, "Shortcut for opening file")
-        
-        self.new_shortcut = ttk.Entry(shortcut_frame, width=15, font=("Helvetica", 12))
-        self.new_shortcut.insert(0, self.shortcuts['new'])
-        self.new_shortcut.pack(side="left", padx=5)
-        self.add_tooltip(self.new_shortcut, "Shortcut for clearing editor")
-        
-        apply_shortcuts = ttk.Button(shortcut_frame, text="Apply Shortcuts", 
-                                   command=self.update_shortcuts, 
-                                   style="Secondary.TButton")
-        apply_shortcuts.pack(side="left", padx=10)
+        self.shortcut_entries = {}
+        for row, (action, label) in enumerate([("save", "Save File"), ("open", "Open File"),
+                                               ("new", "Clear Editor")]):
+            ttk.Label(shortcut_frame, text=label).grid(row=row, column=0, sticky="w", padx=15)
+            entry = ttk.Entry(shortcut_frame, width=20, font=("Helvetica", 12))
+            entry.insert(0, self.shortcuts[action])
+            entry.grid(row=row, column=1, padx=5, pady=5)
+            self.shortcut_entries[action] = entry
+
+        apply_shortcuts = ttk.Button(shortcut_frame, text="Apply Shortcuts",
+                                     command=self.update_shortcuts, style="Secondary.TButton")
+        apply_shortcuts.grid(row=2, column=2, padx=10)
         self.add_tooltip(apply_shortcuts, "Apply new shortcut settings")
         
         # Buttons
@@ -460,7 +494,7 @@ class AutoTyperApp:
 
     def setup_slider_option(self, parent, row, label_text, min_val, max_val, default, var_name):
         label = ttk.Label(parent, text=label_text, font=("Helvetica", 12))
-        label.grid(row=row, column=0, sticky="w", padx=15, pady=12)
+        label.grid(row=row, column=0, sticky="w", padx=15, pady=8)
         
         var = tk.DoubleVar(value=default)
         setattr(self, var_name, var)
@@ -468,11 +502,11 @@ class AutoTyperApp:
         slider = ttk.Scale(parent, from_=min_val, to=max_val, 
                           variable=var, 
                           orient="horizontal",
-                          length=350)
-        slider.grid(row=row, column=1, padx=15, pady=12)
+                          length=180)
+        slider.grid(row=row, column=1, padx=10, pady=8, sticky="ew")
         
         value_frame = ttk.Frame(parent)
-        value_frame.grid(row=row, column=2, padx=15, pady=12)
+        value_frame.grid(row=row, column=2, padx=15, pady=8)
         
         value_label = ttk.Label(value_frame, text=f"{default:.2f}", width=5, font=("Helvetica", 12))
         value_label.pack(side="left")
@@ -491,87 +525,84 @@ class AutoTyperApp:
                 logging.error(f"Error updating slider {var_name}: {e}")
         
         var.trace_add("write", update_label)
-        slider.set(default)  # Ensure slider starts at default
+
+    def _fit_window(self, size):
+        width, height = map(int, size.split("x"))
+        width = min(width, self.root.winfo_screenwidth() - 20)
+        height = min(height, self.root.winfo_screenheight() - 80)
+        self.root.geometry(f"{width}x{height}")
 
     def change_window_size(self, size):
-        self.root.geometry(size)
+        self._fit_window(size)
         self.save_config()
         logging.info(f"Window size changed to {size}")
 
     def update_shortcuts(self):
-        # Unbind previous shortcuts
-        for action, binding in self.shortcuts.items():
-            try:
-                self.root.unbind(binding)
-            except tk.TclError:
-                pass
-        
-        # Update shortcuts
-        self.shortcuts['save'] = self.save_shortcut.get() or '<Control-s>'
-        self.shortcuts['open'] = self.open_shortcut.get() or '<Control-o>'
-        self.shortcuts['new'] = self.new_shortcut.get() or '<Control-n>'
-        
-        # Bind new shortcuts
+        proposed = {
+            action: entry.get().strip() or self.DEFAULT_SHORTCUTS[action]
+            for action, entry in self.shortcut_entries.items()
+        }
+        # Tk normalizes equivalent shortcuts (e.g. <Control-s> and <Control-Key-s>).
+        # Validate all three before removing any working bindings.
+        check = "<<AutoTyperShortcutCheck>>"
         try:
-            self.root.bind(self.shortcuts['save'], lambda e: self.save_file_content())
-            self.root.bind(self.shortcuts['open'], lambda e: self.browse_file())
-            self.root.bind(self.shortcuts['new'], lambda e: self.clear_editor())
+            self.root.event_add(check, *proposed.values())
+            keys = self.root.event_info(check)
+            if len(keys) != len(proposed):
+                raise ValueError("Choose a different key for each action.")
+            if any(
+                not key.startswith("<") or not key.endswith(">") or
+                key.count("<") != 1 or "Key-" not in key
+                for key in keys
+            ):
+                raise ValueError("Use one key combination per shortcut, such as <Control-s>.")
+        except (tk.TclError, ValueError) as error:
+            if self._loading_config:
+                logging.warning("Ignoring invalid saved shortcuts: %s", error)
+            else:
+                messagebox.showerror("Invalid shortcuts", str(error))
+        else:
+            for action, binding_id in self._shortcut_ids.items():
+                self.root.unbind(self.shortcuts[action], binding_id)
+            self.shortcuts = proposed
+            self._shortcut_ids = {
+                'save': self.root.bind(proposed['save'], lambda e: self.save_file_content()),
+                'open': self.root.bind(proposed['open'], lambda e: self.browse_file()),
+                'new': self.root.bind(proposed['new'], lambda e: self.clear_editor()),
+            }
             self.save_config()
-            logging.info("Shortcuts updated")
-        except tk.TclError as e:
-            logging.error(f"Error binding shortcuts: {e}")
-            messagebox.showerror("Error", f"Invalid shortcut format: {e}")
+        finally:
+            self.root.event_delete(check)
+            for action, entry in self.shortcut_entries.items():
+                entry.delete(0, tk.END)
+                entry.insert(0, self.shortcuts[action])
 
     def setup_info_tab(self):
         info_frame = ttk.Frame(self.info_frame, style="Tab.TFrame")
-        info_frame.pack(fill="both", expand=True, padx=25, pady=25)
+        info_frame.pack(fill="both", expand=True, padx=16, pady=12)
         
         title_label = ttk.Label(info_frame, text="How to Use Auto Typer", 
                                font=("Helvetica", 18, "bold"), 
-                               foreground=self.primary_color)
-        title_label.pack(anchor="w", padx=15, pady=(0, 25))
-        
-        self.create_info_section(info_frame, "Getting Started", 
-                                """1. Load a text file with 'Browse' or type in the editor
-2. Adjust settings in the Options tab
-3. Click 'Start Typing' and focus on your target app
-4. Press the configured hotkey (default: ESC) to stop typing
-                                
-⚠ Warning: Use responsibly. Automated typing can be misused.""")
-        
-        self.create_info_section(info_frame, "Tips for Best Results", 
-                                """• Open the target app before starting
-• Ensure the cursor is positioned correctly
-• Split long texts into smaller parts
-• Test settings with short texts first
-• Save frequently used texts as presets""")
-        
-        self.create_info_section(info_frame, "Keyboard Shortcuts", 
-                                """ESC (or configured hotkey): Stop typing
-Configurable in Options > General:
-• Save File
-• Open File
-• Clear Editor
-Tab: Navigate between controls""")
-        
-        self.create_info_section(info_frame, "Statistics", 
-                                """Statistics are shown after each typing session:
-• Words per minute (WPM)
-• Total characters typed
-• Duration of typing session""")
-        
-        footer_frame = ttk.Frame(info_frame, style="Tab.TFrame")
-        footer_frame.pack(fill="x", padx=15, pady=(25, 10))
-        
-        version_info = ttk.Label(footer_frame, 
-                                text="Auto Typer v1.1.0 - Realistic Typing Automation",
-                                foreground=self.gray_text,
-                                font=("Helvetica", 10))
-        version_info.pack(side="left")
+                               style="Section.TLabel")
+        title_label.pack(anchor="w", padx=15, pady=(0, 8))
+
+        self.create_info_section(info_frame, "Getting Started",
+            "1. Open a text file or type in the editor.\n"
+            "2. Adjust the options and try Preview Typing.\n"
+            "3. Select Start Typing and confirm. You have three seconds to focus the destination.")
+        self.create_info_section(info_frame, "Before You Start",
+            "Use a plain text editor first. Tabs may move focus and Enter may send a message. "
+            "Keep the cursor in the destination until typing ends.")
+        self.create_info_section(info_frame, "Keyboard Shortcuts",
+            "Press Esc or your chosen stop key to cancel. You can also click Stop.\n"
+            "Change the save, open and clear shortcuts in Options > General.")
+        self.create_info_section(info_frame, "Statistics",
+            "The summary shows words per minute, characters and elapsed time. "
+            "The three-second countdown is excluded.")
 
     def create_info_section(self, parent, title, content):
         section_frame = ttk.Frame(parent, style="Tab.TFrame")
-        section_frame.pack(fill="x", padx=15, pady=12)
+        section_frame.pack(fill="x", padx=15, pady=8)
         
         color_bar = tk.Frame(section_frame, background=self.primary_color, width=4)
         color_bar.pack(side="left", fill="y", padx=(0, 12))
@@ -580,14 +611,13 @@ Tab: Navigate between controls""")
         content_frame.pack(side="left", fill="both", expand=True)
         
         title_label = ttk.Label(content_frame, text=title, 
-                               font=("Helvetica", 14, "bold"), 
-                               foreground=self.text_color)
+                               font=("Helvetica", 14, "bold"))
         title_label.pack(anchor="w", pady=(0, 6))
         
         content_label = ttk.Label(content_frame, text=content, 
                                  justify="left",
-                                 wraplength=650,
-                                 foreground=self.gray_text,
+                                 wraplength=570,
+                                 style="Description.TLabel",
                                  font=("Helvetica", 11))
         content_label.pack(anchor="w")
 
@@ -595,12 +625,12 @@ Tab: Navigate between controls""")
         file_path = filedialog.askopenfilename(filetypes=[("Text Files", "*.txt"), ("Markdown Files", "*.md"), ("All Files", "*.*")])
         if file_path:
             try:
+                with open(file_path, 'r', encoding='utf-8-sig') as file:
+                    content = file.read()
                 self.file_entry.delete(0, tk.END)
                 self.file_entry.insert(0, file_path)
-                with open(file_path, 'r', encoding='utf-8') as file:
-                    content = file.read()
-                    self.editor.delete("1.0", tk.END)
-                    self.editor.insert(tk.END, content)
+                self.editor.delete("1.0", tk.END)
+                self.editor.insert(tk.END, content)
                 logging.info(f"Loaded file: {file_path}")
             except Exception as e:
                 messagebox.showerror("Error", f"Could not read file: {e}")
@@ -620,7 +650,7 @@ Tab: Navigate between controls""")
             
         try:
             with open(path, 'w', encoding='utf-8') as file:
-                file.write(self.editor.get("1.0", tk.END).rstrip())
+                file.write(self.editor.get("1.0", "end-1c"))
             messagebox.showinfo("Success", "File saved successfully!")
             logging.info(f"Saved file: {path}")
         except Exception as e:
@@ -638,15 +668,13 @@ Tab: Navigate between controls""")
         self.delete_var.set(0.0)
         self.pause_var.set(0.0)
         self.hotkey_entry.delete(0, tk.END)
-        self.hotkey_entry.insert(0, 'esc')
+        self.hotkey = 'esc'
+        self.hotkey_entry.insert(0, self.hotkey)
         self.preset_var.set("Custom")
         self.size_var.set("800x900")
-        self.save_shortcut.delete(0, tk.END)
-        self.save_shortcut.insert(0, '<Control-s>')
-        self.open_shortcut.delete(0, tk.END)
-        self.open_shortcut.insert(0, '<Control-o>')
-        self.new_shortcut.delete(0, tk.END)
-        self.new_shortcut.insert(0, '<Control-n>')
+        for action, entry in self.shortcut_entries.items():
+            entry.delete(0, tk.END)
+            entry.insert(0, self.DEFAULT_SHORTCUTS[action])
         self.update_shortcuts()
         self.change_window_size("800x900")
         if self.dark_mode:
@@ -670,6 +698,9 @@ Tab: Navigate between controls""")
         self.save_config()
 
     def save_config(self):
+        # Widget callbacks also run while the form is being built and populated.
+        if self._loading_config:
+            return
         config = {
             "dark_mode": self.dark_mode,
             "delay": self.delay_var.get(),
@@ -681,175 +712,174 @@ Tab: Navigate between controls""")
             "shortcuts": self.shortcuts
         }
         try:
-            with open(self.config_file, 'w') as f:
+            with open(self.config_file, 'w', encoding='utf-8') as f:
                 json.dump(config, f)
             logging.info("Configuration saved")
         except Exception as e:
             logging.error(f"Failed to save config: {e}")
 
     def load_config(self):
+        self._loading_config = True
         try:
-            if os.path.exists(self.config_file):
-                with open(self.config_file, 'r') as f:
-                    config = json.load(f)
-                self.dark_mode = config.get("dark_mode", False)
-                if self.dark_mode:
-                    self.toggle_dark_mode()
-                self.delay_var.set(config.get("delay", 0.0))
-                self.typo_var.set(config.get("typo", 0.0))
-                self.delete_var.set(config.get("delete", 0.0))
-                self.pause_var.set(config.get("pause", 0.0))
-                self.hotkey = config.get("hotkey", "esc")
+            with open(self.config_file, encoding='utf-8') as f:
+                config = json.load(f)
+            if not isinstance(config, dict):
+                raise ValueError("Expected a JSON object")
+
+            if (config.get("dark_mode") is True) != self.dark_mode:
+                self.toggle_dark_mode()
+            for name, var, maximum in (
+                ("delay", self.delay_var, 2.0), ("typo", self.typo_var, 0.2),
+                ("delete", self.delete_var, 0.3), ("pause", self.pause_var, 0.3),
+            ):
+                value = config.get(name)
+                if type(value) in (int, float) and 0 <= value <= maximum:
+                    var.set(value)
+
+            hotkey = config.get("hotkey")
+            if isinstance(hotkey, str) and hotkey.strip():
+                self.hotkey = hotkey.strip()
                 self.hotkey_entry.delete(0, tk.END)
                 self.hotkey_entry.insert(0, self.hotkey)
-                self.size_var.set(config.get("window_size", "800x900"))
-                self.change_window_size(self.size_var.get())
-                self.shortcuts.update(config.get("shortcuts", self.shortcuts))
-                self.save_shortcut.delete(0, tk.END)
-                self.save_shortcut.insert(0, self.shortcuts['save'])
-                self.open_shortcut.delete(0, tk.END)
-                self.open_shortcut.insert(0, self.shortcuts['open'])
-                self.new_shortcut.delete(0, tk.END)
-                self.new_shortcut.insert(0, self.shortcuts['new'])
+            size = config.get("window_size")
+            if size in self.WINDOW_SIZES:
+                self.size_var.set(size)
+                self.change_window_size(size)
+            shortcuts = config.get("shortcuts")
+            if isinstance(shortcuts, dict):
+                for action, entry in self.shortcut_entries.items():
+                    binding = shortcuts.get(action)
+                    if isinstance(binding, str):
+                        entry.delete(0, tk.END)
+                        entry.insert(0, binding)
                 self.update_shortcuts()
-                logging.info("Configuration loaded")
-        except Exception as e:
-            logging.error(f"Failed to load config: {e}")
+        except FileNotFoundError:
+            pass  # First launch
+        except (OSError, ValueError, tk.TclError) as error:
+            logging.warning("Could not load settings: %s", error)
+        finally:
+            self._loading_config = False
+
+    def _steps(self, content):
+        return typing_steps(content, self.delay_var.get(), self.typo_var.get(),
+                            self.delete_var.get(), self.pause_var.get())
 
     def start_typing(self):
-        content = self.editor.get("1.0", tk.END).strip()
-        if not content:
+        if self.progress_win is not None:
+            return
+        content = self.editor.get("1.0", "end-1c")
+        if not content.strip():
             messagebox.showerror("Error", "No content to type.")
             return
-        
+
+        # PyAutoGUI silently skips unknown characters. A later correction
+        # would then backspace over text that we did not type.
+        for char in set(content):
+            if char not in "\n\t" and (not char.isprintable() or not pyautogui.isValidKey(char)):
+                messagebox.showerror("Unsupported character",
+                                     f"Cannot type {char!r} on this keyboard. "
+                                     "Edit the text before starting.")
+                return
+
+        self.hotkey = self.hotkey_entry.get().strip().lower() or "esc"
+        if not messagebox.askokcancel(
+            "Start Typing",
+            "Click OK, then focus the destination within 3 seconds.\n"
+            "Line breaks and tabs send Enter and Tab to that application.\n\n"
+            f"Press {self.hotkey.upper()} or click Stop to cancel."
+        ):
+            return
+
         try:
-            delay = float(self.delay_var.get())
-            typo = float(self.typo_var.get())
-            delete = float(self.delete_var.get())
-            pause = float(self.pause_var.get())
-            self.hotkey = self.hotkey_entry.get().lower().strip()
-            if not self.hotkey:
-                self.hotkey = 'esc'
-                self.hotkey_entry.insert(0, 'esc')
-            if delay < 0 or typo < 0 or delete < 0 or pause < 0:
-                raise ValueError("Settings cannot be negative")
-        except ValueError as e:
-            messagebox.showerror("Error", f"Invalid settings: {e}")
-            logging.error(f"Invalid settings: {e}")
+            self.stop_pressed, self.remove_stop_key = watch_stop_key(self.hotkey)
+        except Exception as error:
+            messagebox.showerror("Stop key unavailable",
+                                 f"Cannot use {self.hotkey!r} to stop typing.\n{error}")
             return
-        
-        result = messagebox.askokcancel(
-            "Start Typing", 
-            "Click OK, then quickly click into your target document.\n"
-            "Typing will begin in 3 seconds.\n\n"
-            f"Press {self.hotkey.upper()} to stop typing.\n\n"
-            "⚠ Warning: Use responsibly to avoid unintended automation."
-        )
-        
-        if not result:
-            return
-            
+
+        self.close_preview()
+        self.steps = self._steps(content)
+        self.content = content
+        self.position = 0
+        self.started_at = None
         self.root.withdraw()
         self.progress_win = tk.Toplevel(self.root)
         self.progress_win.title("Typing Progress")
-        self.progress_win.geometry("300x100")
-        self.progress_label = ttk.Label(self.progress_win, text="Preparing to type...")
-        self.progress_label.pack(pady=20)
-        self.progress_bar = ttk.Progressbar(self.progress_win, mode='indeterminate')
-        self.progress_bar.pack(fill="x", padx=20)
-        self.progress_bar.start()
-        
-        self.typing_thread = threading.Thread(
-            target=self.slow_write_to_word,
-            args=(content, delay, delete, typo, pause)
-        )
-        self.typing_thread.daemon = True
-        self.typing_thread.start()
+        self.progress_win.protocol("WM_DELETE_WINDOW", self.stop_typing)
+        self.progress_label = ttk.Label(self.progress_win, text="Focus your document…")
+        self.progress_label.pack(padx=24, pady=12)
+        self.progress_bar = ttk.Progressbar(self.progress_win, length=260, maximum=len(content))
+        self.progress_bar.pack(padx=20)
+        ttk.Button(self.progress_win, text="Stop", command=self.stop_typing,
+                   style="Accent.TButton").pack(pady=12)
+        self.next_key_at = time.monotonic() + 3
+        self._typing_after = self.root.after(10, self._type_next)
 
-    def slow_write_to_word(self, content, delay=0.3, delete_chance=0.15, typo_chance=0.03, pause_chance=0.1):
-        self.stop_typing = False
-        start_time = time.time()
-        char_count = 0
-        
-        stop_thread = threading.Thread(target=self.listen_for_stop)
-        stop_thread.daemon = True
-        stop_thread.start()
-        
-        time.sleep(3)
-        self.root.after(0, lambda: self.progress_label.config(text="Typing in progress..."))
-        
-        words = content.split()
-        typed_text = []
-        
+    def _type_next(self):
+        self._typing_after = None
         try:
-            for i, word in enumerate(words):
-                if self.stop_typing:
-                    break
-                
-                if random.random() < typo_chance:
-                    typo_word = word[:-1] + random.choice('abcdefghijklmnopqrstuvwxyz')
-                    pyautogui.write(typo_word + ' ')
-                    char_count += len(typo_word) + 1
-                    time.sleep(0.5)
-                    pyautogui.hotkey('ctrl', 'backspace')
-                    time.sleep(0.7)
-                
-                pyautogui.write(word + ' ')
-                char_count += len(word) + 1
-                typed_text.append(word)
-                time.sleep(delay)
-                
-                if self.stop_typing:
-                    break
-                
-                if random.random() < pause_chance:
-                    time.sleep(random.uniform(2, 5))
-                
-                if random.random() < delete_chance and len(typed_text) > 10:
-                    delete_count = min(10, len(typed_text))
-                    for _ in range(delete_count):
-                        pyautogui.hotkey('ctrl', 'backspace')
-                        typed_text.pop()
-                        char_count -= len(word) + 1
-                    time.sleep(1.5)
-                    for word in typed_text[-delete_count:]:
-                        pyautogui.write(word + ' ')
-                        char_count += len(word) + 1
-                        time.sleep(delay)
-                        if self.stop_typing:
-                            break
-                
-                self.root.after(0, lambda: self.progress_label.config(
-                    text=f"Typing... {i+1}/{len(words)} words"))
-        
-        except Exception as e:
-            logging.error(f"Typing error: {e}")
-            self.root.after(0, lambda: messagebox.showerror("Error", f"Typing failed: {e}"))
-        
-        finally:
-            duration = time.time() - start_time
-            wpm = (len(typed_text) / duration) * 60 if duration > 0 else 0
-            stats = f"Typing Statistics:\nWPM: {wpm:.1f}\nChars: {char_count}\nDuration: {duration:.1f}s"
-            self.root.after(0, self.show_complete_message, stats)
-            logging.info(f"Typing session ended. {stats}")
+            if self.stop_pressed():
+                self.stop_typing()
+                return
 
-    def listen_for_stop(self):
-        while not self.stop_typing:
-            try:
-                if keyboard.is_pressed(self.hotkey):
-                    self.stop_typing = True
-                    break
-            except Exception as e:
-                logging.error(f"Error in stop listener: {e}")
-                break
-            time.sleep(0.01)
+            now = time.monotonic()
+            if now < self.next_key_at:
+                # Keep the stop key responsive during countdowns and long pauses.
+                self._typing_after = self.root.after(15, self._type_next)
+                return
 
-    def show_complete_message(self, stats):
+            step = next(self.steps, None)
+            if step is None:
+                self._finish_typing()
+                return
+            if self.root.focus_displayof() is not None:
+                if self.started_at is None:
+                    raise RuntimeError("Select another application during the countdown.")
+                self.stop_typing()
+                return
+            if self.started_at is None:
+                self.started_at = now
+                self.progress_label.config(text=f"Typing…  {self.hotkey.upper()} to stop")
+
+            if step.key:
+                send_key(step.key)
+                self.position += -1 if step.key == "\b" else 1
+                self.progress_bar.config(value=self.position)
+            self.next_key_at = now + step.delay
+            self._typing_after = self.root.after(10, self._type_next)
+        except Exception as error:
+            logging.exception("Typing failed")
+            self._finish_typing(error=error)
+
+    def stop_typing(self):
+        self._finish_typing(stopped=True)
+
+    def _finish_typing(self, stopped=False, error=None, closing=False):
+        if self.progress_win is None:
+            return
+        if self._typing_after is not None:
+            self.root.after_cancel(self._typing_after)
+            self._typing_after = None
+        try:
+            self.remove_stop_key()
+        except Exception:
+            logging.exception("Could not release stop key")
+        self.progress_win.destroy()
+        self.progress_win = None
+        self.steps = None
+        if closing:
+            return
         self.root.deiconify()
-        if hasattr(self, 'progress_win') and self.progress_win and self.progress_win.winfo_exists():
-            self.progress_win.destroy()
-        if self.stop_typing:
-            messagebox.showinfo("Stopped", "Typing was stopped by user.\n\n" + stats)
+        if error is not None:
+            messagebox.showerror("Typing failed", str(error))
+            return
+
+        duration = time.monotonic() - self.started_at if self.started_at is not None else 0
+        words = len(self.content[:self.position].split())
+        wpm = words * 60 / duration if duration else 0
+        stats = f"WPM: {wpm:.1f}\nChars: {self.position}\nDuration: {duration:.1f}s"
+        if stopped:
+            messagebox.showinfo("Stopped", "Typing stopped.\n\n" + stats)
         else:
             messagebox.showinfo("Complete", "Typing completed successfully!\n\n" + stats)
 
@@ -858,12 +888,11 @@ Tab: Navigate between controls""")
             messagebox.showwarning("Warning", "A preview is already active.")
             return
 
-        content = self.editor.get("1.0", tk.END).strip()
-        if not content:
+        content = self.editor.get("1.0", "end-1c")
+        if not content.strip():
             messagebox.showerror("Error", "No content to preview.")
             return
 
-        self.preview_active = True
         self.preview_win = tk.Toplevel(self.root)
         self.preview_win.title("Typing Preview")
         self.preview_win.geometry("600x400")
@@ -889,94 +918,52 @@ Tab: Navigate between controls""")
         )
         self.preview_console.pack(expand=True, fill="both", padx=5, pady=5)
 
-        def simulate_typing():
-            try:
+        steps = self._steps(content)
+
+        def preview_next():
+            self._preview_after = None
+            step = next(steps, None)
+            if step is None:
+                return
+            if step.key:
                 self.preview_console.config(state="normal")
-                self.preview_console.delete("1.0", tk.END)
-
-                delay = self.delay_var.get()
-                typo_chance = self.typo_var.get()
-                delete_chance = self.delete_var.get()
-                pause_chance = self.pause_var.get()
-
-                words = content.split()
-                typed_words = []
-                
-                for word in words:
-                    if not self.preview_active:
-                        break
-                    if random.random() < pause_chance:
-                        self.preview_console.insert(tk.END, "...\n")
-                        self.preview_win.update()
-                        time.sleep(delay * 2)
-
-                    for char in word:
-                        if not self.preview_active:
-                            break
-                        if random.random() < typo_chance:
-                            self.preview_console.insert(tk.END, random.choice("abcdefghijklmnopqrstuvwxyz"))
-                            self.preview_win.update()
-                            time.sleep(delay / 2)
-                            self.preview_console.insert(tk.END, "\b")
-                            self.preview_console.delete("end-2c", "end-1c")
-                            self.preview_win.update()
-                        
-                        self.preview_console.insert(tk.END, char)
-                        self.preview_win.update()
-                        time.sleep(delay / 2)
-
-                    if not self.preview_active:
-                        break
-                    if random.random() < delete_chance and typed_words:
-                        self.preview_console.delete(f"end-{len(word) + 1}c", "end")
-                        typed_words.pop()
-                        self.preview_win.update()
-                        time.sleep(delay)
-                    else:
-                        self.preview_console.insert(tk.END, " ")
-                        typed_words.append(word)
-                        self.preview_win.update()
-                        time.sleep(delay)
-
+                if step.key == "\b":
+                    self.preview_console.delete("end-2c", "end-1c")
+                else:
+                    self.preview_console.insert(tk.END, step.key)
+                self.preview_console.see(tk.END)
                 self.preview_console.config(state="disabled")
-            except tk.TclError:
-                pass
-            except Exception as e:
-                logging.error(f"Preview typing error: {e}")
+            self._preview_after = self.root.after(max(10, round(step.delay * 1000)), preview_next)
 
-        threading.Thread(target=simulate_typing, daemon=True).start()
+        preview_next()
 
     def close_preview(self):
-        self.preview_active = False
-        if self.preview_win and self.preview_win.winfo_exists():
-            try:
-                self.preview_win.destroy()
-                logging.info("Preview window closed")
-            except tk.TclError as e:
-                logging.error(f"Error destroying preview window: {e}")
-        self.preview_win = None
-        self.preview_console = None
+        if self._preview_after is not None:
+            self.root.after_cancel(self._preview_after)
+            self._preview_after = None
+        if self.preview_win is not None:
+            self.preview_win.destroy()
+            self.preview_win = None
+            self.preview_console = None
 
-    def focus_next_widget(self):
-        current = self.root.focus_get()
-        widgets = [self.file_entry, self.editor, self.notebook]
-        for w in widgets:
-            if current == w:
-                next_widget = widgets[(widgets.index(w) + 1) % len(widgets)]
-                next_widget.focus_set()
-                return True
-        return False
+    def focus_next_widget(self, event):
+        event.widget.tk_focusNext().focus_set()
+        return "break"
 
     def on_closing(self):
         self.save_config()
         self.close_preview()
-        if self.typing_thread and self.typing_thread.is_alive():
-            self.stop_typing = True
-            self.typing_thread.join(timeout=1.0)
+        self._finish_typing(closing=True)
         self.root.destroy()
         logging.info("Application closed")
 
+
 if __name__ == "__main__":
+    try:
+        logging.basicConfig(filename="autotyper.log", level=logging.INFO,
+                            format="%(asctime)s - %(levelname)s - %(message)s")
+    except OSError:
+        logging.basicConfig(level=logging.WARNING)
     try:
         root = tk.Tk()
         app = AutoTyperApp(root)
