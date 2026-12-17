@@ -1,73 +1,55 @@
-# Auto Typer
+# Auto Typer V2
 
-## Overview
-Auto Typer is a desktop application that simulates realistic human typing behavior. It lets you automatically type text content into any application while mimicking natural typing patterns including random pauses, occasional typos, and text revisions.
+Auto Typer enters text from its editor into the application you select. You can preview the text, set a delay between words, and simulate pauses and corrections.
 
-![image](https://github.com/user-attachments/assets/f8782c00-bde1-45ab-9537-5adcdc684fc4)
+![Auto Typer](https://github.com/user-attachments/assets/f8782c00-bde1-45ab-9537-5adcdc684fc4)
 
+## Run from source
 
-## Features
-- **Realistic Typing Simulation**: Mimics human typing with customizable delays, typos, and editing behavior
-- **Text Editor**: Built-in editor for creating or modifying text to be typed
-- **File Management**: Open and save text files directly within the application
-- **Customizable Settings**: Adjust typing speed, typo frequency, deletion chance, and pause behavior
-- **Modern UI**: Clean, intuitive interface with tabbed organization
-- **Emergency Stop**: Press ESC at any time to abort the typing process
+Download the entire V2 branch and extract it. Keep `Auto Typer.py`, `typing_engine.py`, and `logo.ico` together. Open a terminal in the extracted folder and run these commands with Python 3 and Tkinter installed.
 
-## Installation
+```sh
+python -m pip install -r requirements.txt
+python "Auto Typer.py"
+```
 
-### Requirements
-- Python 3.6 or higher
-- Required Python packages:
-  - pyautogui
-  - Pillow (PIL)
-  - keyboard
+Use `python3` if that is how you launch Python. On Linux, use an X11 desktop with Tkinter installed (the `python3-tk` package on Debian and Ubuntu). On macOS, keyboard control may need Accessibility and Input Monitoring access.
 
-### Setup
-1. Clone or download this repository
-2. Install required packages:
-   ```
-   pip install pyautogui pillow keyboard
-   ```
-3. Run the application:
-   ```
-   python auto_typer.py
-   ```
+## Type into a document
 
-## Usage
+1. Open a blank document in a plain text editor.
+2. In Auto Typer, enter text or use **Browse** to load a UTF-8 file.
+3. Choose **Preview Typing** to try your settings inside the app. Each run makes its own random choices.
+4. Choose **Start Typing** and confirm. You have three seconds to click in the destination document.
+5. Keep the destination focused. Press **Esc** or your configured stop key to cancel, including during the countdown. You can also click **Stop** or close the progress window.
 
-### Basic Operation
-1. Open the application
-2. Either load a text file using the "Browse" button or type content directly in the editor
-3. Click "Start Typing"
-4. Quickly click into your target application (e.g., Word, Notepad, browser)
-5. The application will automatically type the text with realistic human behavior
-6. Press ESC at any time to stop the typing process
+Line breaks and tabs send Enter and Tab. In a form or chat these keys can submit the text or move focus. Try a short sample first. Automatic indentation or formatting in the destination can affect corrections.
 
-### Customizing Typing Behavior
-Navigate to the "Options" tab to adjust:
-- **Delay between words**: Controls typing speed (0.1-2.0 seconds)
-- **Typo Chance**: Controls how often a typo is made and then corrected (0-20%)
-- **Delete Chance**: Controls how often text is deleted and retyped (0-30%)
-- **Pause Chance**: Controls frequency of natural pauses in typing (0-30%)
+The editor and preview support Unicode. Live typing depends on PyAutoGUI and the active keyboard layout. If a character has no key mapping, Auto Typer asks you to edit it before sending any keystrokes.
 
-## Tips for Best Results
-- Always have your target application open and focused before starting the typing process
-- For longer texts, consider breaking them into smaller chunks
-- Test with shorter texts first to find your preferred settings
-- Make sure your cursor is correctly positioned in the target application
-- Use the ESC key to stop typing at any time
+## Options
 
-## Keyboard Shortcuts
-- **ESC**: Stop the typing process
-- **Ctrl+S**: Save the current text
-- **Ctrl+O**: Open a file
-- **Ctrl+N**: Clear the editor
+In **Typing Behavior**, choose a preset or adjust the sliders. A chance of `0.10` means 10%. Set the three chances to zero to avoid simulated corrections and pauses.
 
-## Troubleshooting
-- If typing doesn't start, make sure you clicked into the target application within the 3-second countdown
-- If typing appears erratic, try reducing the typing speed by increasing the delay value
-- Make sure the target application can receive text input and is not in protected or read-only mode
+| Setting | Behavior |
+| --- | --- |
+| Delay between words | Wait 0 to 2 seconds between words. |
+| Typo Chance | Type a wrong letter and correct it with Backspace. |
+| Delete Chance | Erase and retype the last ten words without crossing tabs or line breaks. |
+| Pause Chance | Wait an extra 2 to 5 seconds between words. |
+| Stop Hotkey | Choose a key such as `esc` or `f5`. |
+
+In **General**, change the theme, window size or editor shortcuts. By default, Ctrl+S saves, Ctrl+O opens a file and Ctrl+N clears the editor. Enter shortcuts in Tk format, such as `<Control-s>`, and click **Apply Shortcuts**.
+
+Auto Typer saves preferences in `autotyper_config.json` in the folder you launch it from. Run it from the same writable folder to keep your preferences between sessions.
+
+## Tests
+
+```sh
+python -m unittest discover -s tests -v
+```
+
+The tests use simulated keyboard input. GUI tests skip when Tk has no display.
 
 ## License
 This software is provided "as is" without warranty of any kind.
